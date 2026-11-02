@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pipeforge/
+lake/
+data/
+exports/
+.pytest_cache/
+.DS_Store
+report.html
