@@ -1,0 +1,139 @@
+# E-commerce analytics: 3 raw sources in 3 formats -> cleaned & validated silver -> gold marts -> exports
+# Run:  pf gen-data -o data && pf run pipeline.yml      (or `make demo` from the project root)
+name: ecommerce
+description: Orders, customers and products from raw files to analytics marts
+engine: duckdb
+vars:
+  data_dir: data
+  min_order_date: "2025-01-01"
+
+steps:
+  # ------------------------------------------------------------------ BRONZE (raw, as delivered)
+  - id: raw_orders
+    type: source.csv
+    path: ${data_dir}/orders.csv
+    layer: bronze
+    checks:
+      - {type: row_count, min: 1}
+      - {type: schema, columns: [order_id, customer_id, product_id, quantity, unit_price, order_ts]}
+
+  - id: raw_customers
+    type: source.json
+    path: ${data_dir}/customers.json
+    layer: bronze
+
+  - id: raw_products
+    type: source.parquet
+    path: ${data_dir}/products.parquet
+    layer: bronze
+
+  # ------------------------------------------------------------------ SILVER (clean, typed, validated)
+  - id: orders
+    type: transform.clean
+    input: raw_orders
+    layer: silver
+    lower: [status]
+    cast: {customer_id: BIGINT, order_ts: TIMESTAMP}
+    dedupe: [order_id]
+    checks:
+      - {type: unique, column: order_id}
+      - {type: not_null, column: customer_id, severity: quarantine}      # orphan orders are set aside
+      - {type: range, column: quantity, min: 1, severity: quarantine}
+      - {type: accepted_values, column: status, values: [completed, shipped, pending, cancelled, returned]}
+      - {type: relationship, column: product_id, to: products, field: product_id}
+      - {type: expression, expr: "order_ts >= TIMESTAMP '${min_order_date} 00:00:00'", severity: warn}
+
+  - id: customers
+    type: transform.clean
+    input: raw_customers
+    layer: silver
+    upper: [country]
+    cast: {signup_date: DATE}
+    dedupe: [customer_id]
+    checks:
+      - {type: unique, column: customer_id}
+      - {type: regex, column: email, pattern: '^[^@\s]+@[^@\s]+\.[a-z]+$', severity: warn, max_failed_pct: 5}
+      - {type: range, column: age, min: 0, max: 120, severity: quarantine}
+
+  - id: products
+    type: transform.clean
+    input: raw_products
+    layer: silver
+    checks:
+      - {type: unique, column: product_id}
+      - {type: range, column: price, min: 0}
+
+  # ------------------------------------------------------------------ GOLD (business marts)
+  - id: order_items
+    type: transform.sql
+    layer: gold
+    partition_by: [order_month]
+    sql: |
+      SELECT o.order_id, o.order_ts, CAST(o.order_ts AS DATE) AS order_date,
+             CAST(date_trunc('month', o.order_ts) AS DATE) AS order_month,
+             o.customer_id, c.country, c.segment, o.product_id, p.category,
+             o.quantity, o.unit_price, o.quantity * o.unit_price AS revenue,
+             o.status, o.payment_method
+      FROM orders o
+      JOIN customers c ON c.customer_id = o.customer_id
+      JOIN products p ON p.product_id = o.product_id
+
+  - id: daily_revenue
+    type: transform.aggregate
+    input: order_items
+    layer: gold
+    where: status IN ('completed', 'shipped')
+    group_by: [order_date]
+    metrics:
+      orders: COUNT(*)
+      customers: COUNT(DISTINCT customer_id)
+      revenue: ROUND(SUM(revenue), 2)
+      avg_order_value: ROUND(AVG(revenue), 2)
+    checks:
+      - {type: row_count, min: 1}
+      - {type: range, column: revenue, min: 0}
+
+  - id: revenue_by_category_country
+    type: transform.sql
+    layer: gold
+    sql: |
+      SELECT category, country, COUNT(*) AS orders, ROUND(SUM(revenue), 2) AS revenue,
+             ROUND(100.0 * SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) / COUNT(*), 2) AS return_rate_pct
+      FROM order_items GROUP BY category, country
+
+  - id: customer_summary
+    type: transform.sql
+    layer: gold
+    sql: |
+      SELECT customer_id, country, segment,
+             COUNT(*) AS n_orders,
+             ROUND(SUM(revenue), 2) AS total_spent,
+             ROUND(AVG(revenue), 2) AS avg_order_value,
+             COUNT(DISTINCT category) AS n_categories,
+             SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) AS n_returns
+      FROM order_items GROUP BY customer_id, country, segment
+
+  - id: top_customers_per_country      # classic "top-N per group" pattern
+    type: transform.sql
+    layer: gold
+    sql: |
+      SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY country ORDER BY total_spent DESC) AS rank_in_country
+        FROM customer_summary) t
+      WHERE rank_in_country <= 5
+
+  # ------------------------------------------------------------------ EXPORTS
+  - id: export_daily_revenue
+    type: sink.csv
+    input: daily_revenue
+    path: exports/daily_revenue
+
+  - id: export_category_country
+    type: sink.parquet
+    input: revenue_by_category_country
+    path: exports/revenue_by_category_country
+
+  - id: print_top_categories
+    type: sink.console
+    input: revenue_by_category_country
+    limit: 5
