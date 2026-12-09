@@ -27,10 +27,17 @@ class DuckDBEngine(Engine):
         options = options or {}
         self._db = duckdb.connect(options.get("database", ":memory:"))
         self._local = threading.local()
+        self._attach_lock = threading.Lock()
         if options.get("threads"):
             self._db.execute(f"SET threads TO {int(options['threads'])}")
         if options.get("memory_limit"):
             self._db.execute(f"SET memory_limit = '{options['memory_limit']}'")
+        s3 = options.get("s3")
+        if s3:  # MinIO / S3 lake support
+            self._db.execute("INSTALL httpfs; LOAD httpfs;")
+            for key in ("endpoint", "access_key_id", "secret_access_key", "region", "url_style", "use_ssl"):
+                if key in s3:
+                    self._db.execute(f"SET GLOBAL s3_{key} = {sql_str(s3[key])}")   # GLOBAL: per-thread cursors must see it too
 
     @property
     def cur(self) -> duckdb.DuckDBPyConnection:
@@ -99,6 +106,50 @@ class DuckDBEngine(Engine):
             rmtree(path)
             os.replace(target, path)
 
+    # ---- databases -------------------------------------------------------
+    @staticmethod
+    def _attach_sql(connection: str, alias: str, read_only: bool) -> str:
+        c = connection
+        ro = ", READ_ONLY" if read_only else ""
+        if c.startswith(("postgres://", "postgresql://")):
+            return f"ATTACH '{_lit(c)}' AS {alias} (TYPE postgres{ro})"
+        if c.startswith("mysql://"):   # the MySQL extension wants key=value pairs, not a URL
+            from urllib.parse import unquote, urlparse
+            u = urlparse(c)
+            parts = {"host": u.hostname, "port": u.port, "user": unquote(u.username or ""),
+                     "password": unquote(u.password or ""), "database": u.path.lstrip("/")}
+            dsn = " ".join(f"{k}={v}" for k, v in parts.items() if v)
+            return f"ATTACH '{_lit(dsn)}' AS {alias} (TYPE mysql{ro})"
+        if c.startswith("sqlite:///"):
+            return f"ATTACH '{_lit(c[len('sqlite:///'):])}' AS {alias} (TYPE sqlite{ro})"
+        if c.endswith((".db", ".sqlite", ".sqlite3")):
+            return f"ATTACH '{_lit(c)}' AS {alias} (TYPE sqlite{ro})"
+        return f"ATTACH '{_lit(c)}' AS {alias}" + (" (READ_ONLY)" if read_only else "")
+
+    def read_database(self, name, connection, table=None, query=None):
+        if not (table or query):
+            raise StepError("source.database needs `table` or `query` (reference tables as src.<table>)")
+        with self._attach_lock:
+            self.cur.execute(self._attach_sql(connection, "src", True))
+            try:
+                self.sql(name, query or f"SELECT * FROM src.{table}")
+            finally:
+                self.cur.execute("DETACH src")
+
+    def write_database(self, name, connection, table, mode="overwrite"):
+        with self._attach_lock:
+            self.cur.execute(self._attach_sql(connection, "dst", False))
+            try:
+                exists = bool(self.cur.execute(
+                    "SELECT 1 FROM information_schema.tables WHERE table_catalog='dst' AND table_name=?",
+                    [table.split(".")[-1]]).fetchall())
+                if mode == "append" and exists:
+                    self.cur.execute(f"INSERT INTO dst.{table} SELECT * FROM {name}")
+                else:
+                    self.cur.execute(f"DROP TABLE IF EXISTS dst.{table}")
+                    self.cur.execute(f"CREATE TABLE dst.{table} AS SELECT * FROM {name}")
+            finally:
+                self.cur.execute("DETACH dst")
 
     # ---- inspection ------------------------------------------------------
     def query(self, sql: str) -> list[dict]:

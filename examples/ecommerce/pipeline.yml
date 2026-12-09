@@ -1,7 +1,7 @@
-# E-commerce analytics: 3 raw sources in 3 formats -> cleaned & validated silver -> gold marts -> exports
+# E-commerce analytics: 3 raw sources in 3 formats -> cleaned & validated silver -> gold marts -> ML -> exports
 # Run:  pf gen-data -o data && pf run pipeline.yml      (or `make demo` from the project root)
 name: ecommerce
-description: Orders, customers and products from raw files to analytics marts
+description: Orders, customers and products from raw files to analytics marts and a return-risk model
 engine: duckdb
 vars:
   data_dir: data
@@ -43,7 +43,7 @@ steps:
       - {type: relationship, column: product_id, to: products, field: product_id}
       - {type: expression, expr: "order_ts >= TIMESTAMP '${min_order_date} 00:00:00'", severity: warn}
 
-  - id: customers
+  - id: customers_clean
     type: transform.clean
     input: raw_customers
     layer: silver
@@ -54,6 +54,19 @@ steps:
       - {type: unique, column: customer_id}
       - {type: regex, column: email, pattern: '^[^@\s]+@[^@\s]+\.[a-z]+$', severity: warn, max_failed_pct: 5}
       - {type: range, column: age, min: 0, max: 120, severity: quarantine}
+
+  - id: customers
+    type: transform.mask            # GDPR: pseudonymise before anything analytical touches the data
+    input: customers_clean
+    layer: silver
+    columns: {email: hash, full_name: redact}
+
+  - id: customers_history
+    type: transform.scd2            # slowly changing dimension: full history of customer changes
+    input: customers
+    layer: silver
+    keys: [customer_id]
+    track: [country, segment]
 
   - id: products
     type: transform.clean
@@ -73,7 +86,8 @@ steps:
              CAST(date_trunc('month', o.order_ts) AS DATE) AS order_month,
              o.customer_id, c.country, c.segment, o.product_id, p.category,
              o.quantity, o.unit_price, o.quantity * o.unit_price AS revenue,
-             o.status, o.payment_method
+             o.status, o.payment_method,
+             CASE WHEN o.status = 'returned' THEN 1 ELSE 0 END AS is_returned
       FROM orders o
       JOIN customers c ON c.customer_id = o.customer_id
       JOIN products p ON p.product_id = o.product_id
@@ -122,6 +136,41 @@ steps:
         FROM customer_summary) t
       WHERE rank_in_country <= 5
 
+  - id: open_orders
+    type: transform.sql
+    sql: SELECT * FROM order_items WHERE status = 'pending'
+
+  # ------------------------------------------------------------------ ML
+  - id: customer_segments
+    type: ml.cluster
+    input: customer_summary
+    layer: gold
+    columns: [n_orders, total_spent, avg_order_value, n_categories]
+    k: 4
+
+  - id: return_model               # learns which orders tend to be returned
+    type: ml.train
+    input: order_items
+    layer: gold
+    name: return_risk
+    target: is_returned
+    features: [category, country, segment, payment_method, quantity, unit_price]
+    model: gradient_boosting
+
+  - id: open_orders_risk           # ...and scores the orders that are still open
+    type: ml.predict
+    inputs: [open_orders, return_model]
+    layer: gold
+    model: return_risk
+
+  - id: suspicious_orders
+    type: ml.anomaly
+    input: order_items
+    layer: gold
+    columns: [quantity, unit_price, revenue]
+    contamination: 0.005
+    max_rows: 200000
+
   # ------------------------------------------------------------------ EXPORTS
   - id: export_daily_revenue
     type: sink.csv
@@ -132,6 +181,12 @@ steps:
     type: sink.parquet
     input: revenue_by_category_country
     path: exports/revenue_by_category_country
+
+  - id: load_warehouse
+    type: sink.database
+    input: revenue_by_category_country
+    connection: exports/warehouse.db        # SQLite here; use postgres://user:pass@host/db in production
+    table: revenue_by_category_country
 
   - id: print_top_categories
     type: sink.console

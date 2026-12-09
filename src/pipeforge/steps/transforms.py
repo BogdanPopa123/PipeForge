@@ -1,9 +1,12 @@
-"""Transform steps. SQL-first: every transform compiles to a SELECT run by the engine."""
+"""Transform steps. SQL-first so that the same definition runs on DuckDB and Spark."""
 from __future__ import annotations
 
+import os
+from datetime import datetime
+
 from ..errors import ConfigError
-from ..registry import step
-from ..utils import snake_case, sql_str
+from ..registry import resolve_callable, step
+from ..utils import is_remote, parse_duration, snake_case, sql_str
 
 
 def _list(v) -> list:
@@ -117,3 +120,95 @@ def transform_union(ctx):
     e.sql(ctx.out, " UNION ALL ".join(f"SELECT {cols} FROM {i}" for i in ctx.inputs))
 
 
+@step("transform.python", cacheable=False)
+def transform_python(ctx):
+    """Escape hatch: your function gets the inputs as pandas DataFrames and returns one.
+    Params: callable ('file.py:func'), kwargs."""
+    fn = resolve_callable(ctx.param("callable"), ctx.cfg.base_dir)
+    frames = [ctx.engine.to_pandas(i) for i in ctx.inputs]
+    ctx.engine.register(ctx.out, fn(*frames, **ctx.param("kwargs", {})))
+
+
+@step("transform.mask")
+def transform_mask(ctx):
+    """PII protection (GDPR): Params: columns: {col: hash | redact | null | partial | drop}."""
+    e, src = ctx.engine, ctx.input()
+    rules = ctx.param("columns")
+    exprs = []
+    for col in e.column_names(src):
+        rule, c = rules.get(col), e.q(col)
+        if rule is None:
+            exprs.append(c)
+        elif rule == "hash":
+            exprs.append(f"{e.hash_expr(c)} AS {col}")       # pseudonymisation: joins still work
+        elif rule == "redact":
+            exprs.append(f"CASE WHEN {c} IS NULL THEN NULL ELSE '***' END AS {col}")
+        elif rule == "null":
+            exprs.append(f"CAST(NULL AS STRING) AS {col}")
+        elif rule == "partial":
+            exprs.append(f"CONCAT(SUBSTR(CAST({c} AS STRING), 1, 2), '***') AS {col}")
+        elif rule != "drop":
+            raise ConfigError(f"Unknown mask rule '{rule}' for column {col}")
+    e.sql(ctx.out, f"SELECT {', '.join(exprs)} FROM {src}")
+
+
+@step("transform.sessionize")
+def transform_sessionize(ctx):
+    """Assign session ids to an event log: a new session starts after `gap` of inactivity.
+    Params: user (column), ts (column), gap (default 30m)."""
+    e, src = ctx.engine, ctx.input()
+    user, ts = ctx.param("user"), ctx.param("ts")
+    gap = parse_duration(ctx.param("gap", "30m"))
+    cols = ", ".join(e.q(c) for c in e.column_names(src))
+    w = f"(PARTITION BY {user} ORDER BY {ts})"
+    e.sql(ctx.out, f"""
+        SELECT {cols},
+               CONCAT(CAST({user} AS STRING), '-', CAST(SUM(_new) OVER (PARTITION BY {user} ORDER BY {ts}
+                      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS STRING)) AS session_id
+        FROM (SELECT *, CASE WHEN LAG({ts}) OVER {w} IS NULL
+                              OR {e.epoch_expr(ts)} - {e.epoch_expr(f'LAG({ts}) OVER {w}')} > {gap}
+                         THEN 1 ELSE 0 END AS _new FROM {src}) s""")
+
+
+@step("transform.scd2", cacheable=False)
+def transform_scd2(ctx):
+    """Slowly Changing Dimension type 2: keeps full history of changes.
+    Params: keys: [cols], track: [cols] (default: all non-key columns).
+    Adds valid_from, valid_to, is_current. History lives in this step's lake output."""
+    e, src = ctx.engine, ctx.input()
+    keys = _list(ctx.param("keys"))
+    cols = e.column_names(src)
+    track = _list(ctx.params.get("track")) or [c for c in cols if c not in keys]
+    now = f"CAST('{datetime.now().isoformat(sep=' ', timespec='seconds')}' AS TIMESTAMP)"
+    h = "md5(concat_ws('|', " + ", ".join(f"COALESCE(CAST({c} AS STRING), '')" for c in track) + "))"
+    sel = ", ".join(cols)
+    inc, prev, chg = ctx.tmp("inc"), ctx.tmp("prev"), ctx.tmp("chg")
+    e.sql(inc, f"SELECT {sel}, {h} AS _hash FROM {src}")
+    path = ctx.cfg.lake_path(ctx.step.layer or "_staging", ctx.step.id)
+    has_prev = is_remote(path) or os.path.isdir(path)
+    if has_prev:
+        try:
+            e.read_files(prev, "parquet", path)
+        except Exception:  # noqa: BLE001 - first run on remote storage
+            has_prev = False
+    if not has_prev:
+        e.sql(ctx.out, f"SELECT {sel}, _hash, {now} AS valid_from, CAST(NULL AS TIMESTAMP) AS valid_to, "
+                       f"TRUE AS is_current FROM {inc}")
+        e.drop(inc)
+        return {"new_versions": e.count(ctx.out), "closed_versions": 0}
+    on = " AND ".join(f"i.{k} = p.{k}" for k in keys)
+    e.sql(chg, f"SELECT {', '.join('i.' + c for c in cols)}, i._hash FROM {inc} i LEFT JOIN "
+               f"(SELECT * FROM {prev} WHERE is_current) p ON {on} WHERE p.{keys[0]} IS NULL OR p._hash <> i._hash")
+    closing = f"p.is_current AND EXISTS (SELECT 1 FROM {chg} i WHERE {on})"
+    e.sql(ctx.out, f"""
+        SELECT {', '.join('p.' + c for c in cols)}, p._hash, p.valid_from,
+               CASE WHEN {closing} THEN {now} ELSE p.valid_to END AS valid_to,
+               CASE WHEN {closing} THEN FALSE ELSE p.is_current END AS is_current
+        FROM {prev} p
+        UNION ALL
+        SELECT {sel}, _hash, {now}, CAST(NULL AS TIMESTAMP), TRUE FROM {chg}""")
+    n_new = e.count(chg)
+    closed = int(e.scalar(f"SELECT COUNT(*) AS n FROM {prev} p WHERE {closing}") or 0)
+    for t in (inc, prev, chg):
+        e.drop(t)
+    return {"new_versions": n_new, "closed_versions": closed}

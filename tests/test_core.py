@@ -119,6 +119,29 @@ def test_select_runs_only_ancestors(make):
     assert [s["step_id"] for s in res.steps] == ["src", "big"]
 
 
+def test_retries_and_python_steps(make, tmp_path):
+    (tmp_path / "funcs.py").write_text(textwrap.dedent("""
+        import pandas as pd
+        calls = {"n": 0}
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise RuntimeError("temporary outage")
+            return pd.DataFrame({"v": [1, 2, 3]})
+        def double(df, factor=2):
+            return df.assign(v=df.v * factor)
+    """))
+    r = make("""
+    name: py
+    steps:
+      - {id: src, type: source.python, callable: "funcs.py:flaky", retries: 3, retry_delay: 0.01}
+      - {id: dbl, type: transform.python, input: src, callable: "funcs.py:double", kwargs: {factor: 10}}
+    """)
+    res = r.run()
+    assert res.ok and res.step("src")["attempts"] == 3
+    assert [x["v"] for x in rows(r, "dbl")] == [10, 20, 30]
+
+
 def test_plugins_autoload(make, tmp_path):
     (tmp_path / "plugins").mkdir()
     (tmp_path / "plugins" / "mine.py").write_text(textwrap.dedent("""

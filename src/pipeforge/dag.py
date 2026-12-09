@@ -78,7 +78,7 @@ def ancestors(deps: dict[str, list[str]], targets: Iterable[str]) -> set[str]:
 def to_mermaid(cfg: PipelineConfig, statuses: dict[str, str] | None = None) -> str:
     deps = build_dag(cfg)
     lines = ["flowchart LR"]
-    shape = {"source": ("[(", ")]"), "sink": ("[/", "/]")}
+    shape = {"source": ("[(", ")]"), "sink": ("[/", "/]"), "ml": ("{{", "}}")}
     for s in cfg.steps:
         if s.id not in deps:
             continue

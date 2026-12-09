@@ -60,6 +60,35 @@ def sink_json(ctx):
     return _write_files(ctx, "json")
 
 
+@step("sink.database")
+def sink_database(ctx):
+    """Load into Postgres / MySQL / SQLite / DuckDB file. Params: connection, table, mode (overwrite|append)."""
+    src = ctx.input()
+    conn = ctx.param("connection")
+    if not is_remote(conn) and not conn.startswith(("postgres", "mysql")):
+        conn = ctx.path(conn[len("sqlite:///"):]) if conn.startswith("sqlite:///") else ctx.path(conn)
+        os.makedirs(os.path.dirname(conn), exist_ok=True)
+    ctx.engine.write_database(src, conn, ctx.param("table"), ctx.param("mode", "overwrite"))
+    return {"rows": ctx.engine.count(src)}
+
+
+@step("sink.topic", cacheable=False)
+def sink_topic(ctx):
+    """Publish every row as a JSON message. Params: topic, broker: {type: file|kafka, ...}, key (column)."""
+    from ..streaming.broker import create_broker
+    import json
+    broker = create_broker(ctx.param("broker", {"type": "file"}), ctx.cfg.base_dir)
+    key = ctx.params.get("key")
+    df = ctx.engine.to_pandas(ctx.input())
+    try:
+        for rec in json.loads(df.to_json(orient="records", date_format="iso")):
+            broker.produce(ctx.param("topic"), rec, key=str(rec[key]) if key else None)
+        broker.flush()
+    finally:
+        broker.close()
+    return {"rows": len(df)}
+
+
 @step("sink.console", cacheable=False)
 def sink_console(ctx):
     """Print a preview. Params: limit (default 10)."""

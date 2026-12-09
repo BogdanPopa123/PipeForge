@@ -26,11 +26,13 @@ def test_example_pipeline_end_to_end(tmp_path, monkeypatch):
         assert res.exit_code == 0, f"{cmd}: {res.output}"
     assert "mermaid" in (tmp_path / "r.html").read_text()
     from pipeforge import Runner, load_config
+    from pipeforge.registry import get_step
     r = Runner(load_config("pipeline.yml"))
-    statuses = {s["step_id"]: s["status"] for s in r.run().steps}             # second run: restored from the lake
+    res = r.run()                                                             # second run: restored from the lake
     r.close()
-    assert statuses.pop("print_top_categories") == "success"                  # console sink is never cached, by design
-    assert set(statuses.values()) == {"cached"}
+    for s in res.steps:
+        expected = "cached" if get_step(s["type"]).cacheable else "success"  # some step types always run, by design
+        assert s["status"] == expected, s
 
 
 def test_cli_reports_failures(tmp_path, monkeypatch):

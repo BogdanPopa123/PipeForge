@@ -26,6 +26,11 @@ class Engine(ABC):
                     partition_by: Optional[list[str]] = None) -> None:
         """Write relation ``name`` as a dataset directory. mode: overwrite | append."""
 
+    @abstractmethod
+    def read_database(self, name: str, connection: str, table: Optional[str] = None, query: Optional[str] = None) -> None: ...
+
+    @abstractmethod
+    def write_database(self, name: str, connection: str, table: str, mode: str = "overwrite") -> None: ...
 
     # ---- inspection ------------------------------------------------------
     @abstractmethod
@@ -65,6 +70,8 @@ class Engine(ABC):
     def regex_match(self, col: str, pattern: str) -> str:
         return f"regexp_matches(CAST({col} AS STRING), '{pattern}')"
 
+    def hash_expr(self, col: str) -> str:
+        return f"sha256(CAST({col} AS STRING))"
 
     def is_numeric(self, type_name: str) -> bool:
         t = type_name.upper()
@@ -74,3 +81,5 @@ class Engine(ABC):
         t = type_name.upper()
         return "CHAR" in t or "STRING" in t or "TEXT" in t
 
+    def epoch_expr(self, col: str) -> str:
+        return f"epoch(CAST({col} AS TIMESTAMP))"

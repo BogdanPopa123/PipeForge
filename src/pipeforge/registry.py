@@ -90,7 +90,7 @@ def load_builtins() -> None:
     if _loaded:
         return
     _loaded = True
-    for mod in ("steps.sources", "steps.transforms", "steps.sinks", "quality.checks"):
+    for mod in ("steps.sources", "steps.transforms", "steps.sinks", "steps.ml", "quality.checks"):
         importlib.import_module(f"pipeforge.{mod}")
     try:  # third-party packages can expose plugins via entry points
         from importlib.metadata import entry_points
@@ -125,3 +125,20 @@ def load_plugins(paths: list[str], base_dir: Path) -> None:
             importlib.import_module(str(item))
 
 
+def resolve_callable(ref: str, base_dir: Path) -> Callable:
+    """'pkg.module:func' or 'path/to/file.py:func' -> callable."""
+    if ":" not in ref:
+        raise ConfigError(f"Callable must look like 'module:function' or 'file.py:function', got {ref!r}")
+    target, func = ref.rsplit(":", 1)
+    if target.endswith(".py"):
+        p = Path(target)
+        if not p.is_absolute():
+            p = base_dir / p
+        name = f"pf_callable_{p.stem}_{abs(hash(str(p.resolve()))) % 10**8}"
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, p)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+        return getattr(sys.modules[name], func)
+    return getattr(importlib.import_module(target), func)
