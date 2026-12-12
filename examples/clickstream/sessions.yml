@@ -1,0 +1,41 @@
+# Batch pipeline over the events landed by the streaming job (lambda-style: stream + batch on the same lake).
+#   pf run sessions.yml
+name: clickstream_batch
+description: Sessionise the raw events written by the streaming job and build a funnel
+steps:
+  - id: events
+    type: source.parquet
+    path: lake/bronze/clickstream/events
+    layer: silver
+
+  - id: sessions_events
+    type: transform.sessionize
+    input: events
+    user: user_id
+    ts: _event_time
+    gap: 30m
+
+  - id: sessions
+    type: transform.sql
+    layer: gold
+    sql: |
+      SELECT session_id, user_id, MIN(_event_time) AS started_at, MAX(_event_time) AS ended_at,
+             COUNT(*) AS events, COUNT(DISTINCT page) AS pages,
+             MAX(CASE WHEN action = 'add_to_cart' THEN 1 ELSE 0 END) AS added_to_cart,
+             MAX(CASE WHEN action = 'purchase' THEN 1 ELSE 0 END) AS purchased,
+             ROUND(SUM(amount), 2) AS revenue
+      FROM sessions_events GROUP BY session_id, user_id
+
+  - id: funnel
+    type: transform.sql
+    layer: gold
+    sql: |
+      SELECT COUNT(*) AS sessions, SUM(added_to_cart) AS with_cart, SUM(purchased) AS with_purchase,
+             ROUND(100.0 * SUM(purchased) / COUNT(*), 2) AS conversion_pct
+      FROM sessions
+    checks:
+      - {type: row_count, min: 1}
+
+  - id: show_funnel
+    type: sink.console
+    input: funnel

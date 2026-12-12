@@ -1,0 +1,52 @@
+# Real-time clickstream analytics.
+#   pf produce --topic clicks --total 20000          (terminal 1: generate events)
+#   pf stream stream.yml --idle-exit --drain          (terminal 2: process them)
+# Real Kafka / Redpanda instead of the built-in file broker (docker compose --profile kafka up -d):
+#   pf produce --kafka localhost:19092 --topic clicks --total 20000
+#   pf stream stream.yml --idle-exit --drain -v 'broker={"type": "kafka", "bootstrap": "localhost:19092"}'
+name: clickstream
+kind: stream
+description: Page views per minute, purchases per device, alerts on traffic spikes
+vars:
+  broker: {type: file, path: .pipeforge/broker}
+broker: ${broker}
+source:
+  topic: clicks
+  max_batch: 3000
+  poll_interval: 1s
+
+event_time: ts            # event-time processing: windows follow the timestamp inside the event
+watermark: 15s            # how long we wait for late / out-of-order events
+
+transform: |
+  SELECT event_id, user_id, page, action, device, amount, ts,
+         action = 'purchase' AS is_purchase
+  FROM batch
+
+checks:                   # failing rows go to the dead-letter queue instead of breaking the stream
+  - {type: not_null, columns: [user_id, event_id]}
+  - {type: accepted_values, column: device, values: [mobile, desktop, tablet]}
+  - {type: range, column: amount, min: 0}
+
+dead_letter: {topic: clicks_dlq}
+
+raw_sink:                 # bronze: every valid event, partitioned by day
+  path: lake/bronze/clickstream/events
+  partition_by: [event_date]
+
+windows:
+  - name: page_views_1m
+    size: 1m
+    group_by: [page]
+    metrics:
+      views: COUNT(*)
+      unique_users: COUNT(DISTINCT user_id)
+    alert: {where: "views > 1200", topic: traffic_alerts}
+
+  - name: sales_5m
+    size: 5m
+    group_by: [device]
+    metrics:
+      purchases: SUM(CASE WHEN is_purchase THEN 1 ELSE 0 END)
+      revenue: ROUND(SUM(amount), 2)
+      conversion_pct: ROUND(100.0 * SUM(CASE WHEN is_purchase THEN 1 ELSE 0 END) / COUNT(*), 2)
