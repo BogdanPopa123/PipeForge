@@ -104,6 +104,7 @@ class Runner:
         # a cached step only has to be loaded if something downstream really executes
         needed = {u for sid, p in plan.items() if not p["hit"] for u in self.deps[sid]}
         _ = self.engine   # create before the worker threads start (lazy init is not thread-safe)
+        self._save_manifest()
         self.store.start_run(run_id, cfg.name, cfg.engine, trigger)
         self.log.info(f"Run {run_id} | pipeline={cfg.name} engine={cfg.engine} steps={len(plan)}")
         t0 = time.time()
@@ -131,6 +132,17 @@ class Runner:
         (self.log.error if failed else self.log.info)(f"Run {run_id} finished: {status} in {duration:.2f}s")
         return result
 
+    def _save_manifest(self) -> None:
+        """Describe the DAG on disk so the dashboard / API can draw lineage without the YAML."""
+        import json
+        d = os.path.join(self.cfg.state_path, "pipelines")
+        os.makedirs(d, exist_ok=True)
+        manifest = {"name": self.cfg.name, "description": self.cfg.description, "engine": self.cfg.engine,
+                    "file": str(self.cfg._source_file), "deps": self.deps,
+                    "steps": {s.id: {"type": s.type, "layer": s.layer, "description": s.description,
+                                     "checks": len(s.checks)} for s in self.cfg.steps if s.enabled}}
+        with open(os.path.join(d, f"{self.cfg.name}.json"), "w") as f:
+            json.dump(manifest, f, indent=2)
 
     def table(self, step_id: str) -> str:
         """Make sure the output of a step is loaded in the engine; returns the relation name."""

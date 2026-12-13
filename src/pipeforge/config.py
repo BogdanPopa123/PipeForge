@@ -113,8 +113,10 @@ class PipelineConfig(BaseModel):
     vars: dict[str, Any] = Field(default_factory=dict)
     lake: LakeConfig = Field(default_factory=LakeConfig)
     state_dir: str = ".pipeforge"
+    models_dir: str = "models"
     plugins: list[str] = Field(default_factory=list)
     max_workers: int = 4
+    schedule: Optional[str] = None
     on_failure: Optional[dict[str, Any]] = None
     on_success: Optional[dict[str, Any]] = None
     steps: list[StepConfig]
@@ -185,7 +187,7 @@ def load_config(path: str | Path, overrides: Optional[dict] = None) -> PipelineC
     """Load and validate a batch pipeline YAML file."""
     raw, p = read_yaml(path, overrides)
     if raw.get("kind", "batch") != "batch":
-        raise ConfigError(f"{p} is a '{raw.get('kind')}' definition; only `kind: batch` pipelines are supported")
+        raise ConfigError(f"{p} is a '{raw.get('kind')}' definition; use `pf stream` for streaming jobs")
     try:
         cfg = PipelineConfig(**raw)
     except Exception as e:
