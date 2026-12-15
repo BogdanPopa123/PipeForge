@@ -10,4 +10,7 @@ def create_engine(name: str, options: dict | None = None) -> Engine:
     if name == "duckdb":
         from .duckdb_engine import DuckDBEngine
         return DuckDBEngine(options)
-    raise ConfigError(f"Unknown engine '{name}'. Available: duckdb")
+    if name == "spark":
+        from .spark_engine import SparkEngine
+        return SparkEngine(options)
+    raise ConfigError(f"Unknown engine '{name}'. Use 'duckdb' or 'spark'.")

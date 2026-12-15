@@ -1,0 +1,154 @@
+# PipeForge infrastructure. Nothing here is required for the default (DuckDB + file broker) mode.
+#
+#   docker compose --profile kafka up -d                       Redpanda (Kafka API) + web console
+#   docker compose --profile spark up -d                       Spark master + 2 workers
+#   docker compose --profile storage up -d                     SeaweedFS (S3 API) + Postgres + MySQL
+#   docker compose --profile airflow up -d                     Apache Airflow (standalone) with pf installed
+#   docker compose --profile app --profile monitoring up -d    API, dashboard, Prometheus, Grafana
+#   docker compose --profile all up -d                         everything
+#   docker compose run --rm pipeforge pf run examples/ecommerce/pipeline.yml --engine spark
+#
+# The repository is mounted at /workspace in every container, so paths are identical on the
+# Spark driver and the executors (a shared volume plays the role of HDFS / S3 here).
+
+x-pipeforge: &pipeforge
+  build: .
+  image: pipeforge:latest
+  working_dir: /workspace
+  volumes:
+    - .:/workspace
+  environment:
+    SPARK_MASTER: spark://spark-master:7077
+    PF_PROJECT: ${PF_PROJECT:-/workspace/examples/ecommerce}
+
+services:
+  # ---- one-off commands: docker compose run --rm pipeforge pf ...
+  pipeforge:
+    <<: *pipeforge
+    profiles: [tools, all]
+
+  # ---- streaming backbone
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    profiles: [kafka, all]
+    command:
+      - redpanda start
+      - --smp 1
+      - --memory 1G
+      - --overprovisioned
+      - --node-id 0
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health"]
+      interval: 5s
+      retries: 20
+
+  redpanda-console:
+    image: redpandadata/console:v2.7.2
+    profiles: [kafka, all]
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports: ["8080:8080"]
+    depends_on: [redpanda]
+
+  # ---- cluster compute
+  spark-master:
+    <<: *pipeforge
+    profiles: [spark, all]
+    command: spark-class org.apache.spark.deploy.master.Master --host spark-master --port 7077 --webui-port 8081
+    ports: ["8081:8081", "7077:7077"]
+
+  spark-worker:
+    <<: *pipeforge
+    profiles: [spark, all]
+    command: spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077 --cores 2 --memory 2g
+    depends_on: [spark-master]
+    deploy:
+      replicas: 2
+
+  # ---- storage
+  s3:   # SeaweedFS: S3-compatible object store (endpoint localhost:9000, key pipeforge / pipeforge123, bucket `lake`)
+    image: chrislusf/seaweedfs:3.80
+    profiles: [storage, all]
+    command: server -dir=/data -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json -ip.bind=0.0.0.0
+    ports: ["9000:9000"]
+    volumes: [s3-data:/data, ./docker/s3.json:/etc/seaweedfs/s3.json:ro]
+
+  s3-init:
+    image: curlimages/curl:8.10.1
+    profiles: [storage, all]
+    depends_on: [s3]
+    entrypoint: ["sh", "-c", "until curl -sf -X PUT http://s3:9000/lake; do sleep 2; done; echo bucket-ready"]
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: [storage, all]
+    environment:
+      POSTGRES_USER: pipeforge
+      POSTGRES_PASSWORD: pipeforge
+      POSTGRES_DB: warehouse
+    ports: ["5432:5432"]
+    volumes: [pg-data:/var/lib/postgresql/data]
+
+  mysql:
+    image: mysql:8.4
+    profiles: [storage, all]
+    environment:
+      MYSQL_ROOT_PASSWORD: pipeforge
+      MYSQL_DATABASE: shop
+      MYSQL_USER: pipeforge
+      MYSQL_PASSWORD: pipeforge
+    ports: ["3306:3306"]
+
+  # ---- orchestration (optional): Airflow UI on :8082, login printed by `docker compose logs airflow`
+  airflow:
+    build:
+      context: .
+      dockerfile: docker/airflow.Dockerfile
+    image: pipeforge-airflow:latest
+    profiles: [airflow, all]
+    command: standalone
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    volumes:
+      - .:/workspace
+      - ./docker/airflow/dags:/opt/airflow/dags
+    ports: ["8082:8080"]
+
+  # ---- serving
+  api:
+    <<: *pipeforge
+    profiles: [app, all]
+    command: pf serve --host 0.0.0.0 --port 8000
+    ports: ["8000:8000"]
+
+  dashboard:
+    <<: *pipeforge
+    profiles: [app, all]
+    command: pf dashboard --port 8501
+    ports: ["8501:8501"]
+
+  # ---- monitoring
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    profiles: [monitoring, all]
+    volumes: [./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.2.2
+    profiles: [monitoring, all]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+
+volumes:
+  s3-data:
+  pg-data:

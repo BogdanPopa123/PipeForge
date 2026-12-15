@@ -1,0 +1,7 @@
+{
+  "identities": [
+    {"name": "pipeforge", "credentials": [{"accessKey": "pipeforge", "secretKey": "pipeforge123"}],
+     "actions": ["Admin", "Read", "Write", "List", "Tagging"]},
+    {"name": "anonymous", "actions": ["Admin", "Read", "Write", "List"]}
+  ]
+}

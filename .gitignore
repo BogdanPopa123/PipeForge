@@ -3,8 +3,10 @@ __pycache__/
 *.egg-info/
 .pipeforge/
 lake/
+models/
 data/
 exports/
+*.duckdb
 .pytest_cache/
 .DS_Store
 report.html

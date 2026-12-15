@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -70,7 +73,7 @@ def _store(project: Optional[str]):
 def run(file: str = typer.Argument("pipeline.yml"), select: Optional[str] = typer.Option(None, "--select", "-s", help="Comma separated step ids; runs them plus everything upstream"),
         resume: bool = typer.Option(False, help="Continue the last failed run (finished steps are not redone)"),
         full_refresh: bool = typer.Option(False, "--full-refresh", help="Ignore the cache, recompute everything"),
-        engine: Optional[str] = typer.Option(None, help="Override engine (duckdb)"), var: Optional[list[str]] = VarOpt):
+        engine: Optional[str] = typer.Option(None, help="Override engine: duckdb | spark"), var: Optional[list[str]] = VarOpt):
     """Run a pipeline."""
     try:
         from .runner import Runner
@@ -189,6 +192,33 @@ def profile(path: str, fmt: Optional[str] = typer.Option(None, "--format")):
         _fail(e)
 
 
+@app.command()
+def auto(data: str, out: str = typer.Option("pipeline.yml", "-o"), name: Optional[str] = typer.Option(None),
+         run_it: bool = typer.Option(False, "--run", help="Run the generated pipeline right away")):
+    """Hackathon mode: point at a folder of csv/json/parquet files, get a full bronze-silver-gold pipeline."""
+    try:
+        from .autopipe import generate_pipeline
+        text = generate_pipeline(data, out, name)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(text)
+        console.print(f"Generated [bold]{out}[/]. Review it, then: pf run {out}")
+        if run_it:
+            run(out, None, False, False, None, None)
+    except PipeForgeError as e:
+        _fail(e)
+
+
+@app.command()
+def init(name: str, template: str = typer.Option("batch", help="batch | stream | ml")):
+    """Scaffold a new project folder with a working example pipeline and a plugin stub."""
+    try:
+        from .scaffold import scaffold
+        path = scaffold(name, template)
+        console.print(f"Project created in [bold]{path}[/]\n  cd {name} && pf run")
+    except PipeForgeError as e:
+        _fail(e)
+
+
 @app.command("gen-data")
 def gen_data(out: str = typer.Option("data", "-o"), rows: int = typer.Option(50_000), seed: int = 42):
     """Generate the (dirty) e-commerce demo dataset: orders.csv, customers.json, products.parquet."""
@@ -233,6 +263,89 @@ def query(sql: str, project: Optional[str] = typer.Option(None), n: int = typer.
         console.print(_rich_table(json.loads(df.to_json(orient="records", date_format="iso")), list(df.columns)))
     except Exception as e:  # noqa: BLE001
         _fail(e)
+
+
+# ---------------------------------------------------------------- streaming
+@app.command()
+def stream(file: str = typer.Argument("stream.yml"), max_batches: Optional[int] = typer.Option(None),
+           duration: Optional[float] = typer.Option(None, help="Stop after N seconds"),
+           idle_exit: bool = typer.Option(False, "--idle-exit", help="Stop when the topic is exhausted"),
+           drain: bool = typer.Option(False, help="Finalise open windows on exit"), var: Optional[list[str]] = VarOpt):
+    """Run a streaming job (kind: stream)."""
+    try:
+        from .streaming.job import StreamJob, load_stream_config
+        job = StreamJob(load_stream_config(file, _vars(var)))
+        totals = job.run(max_batches=max_batches, duration=duration, idle_exit=idle_exit, drain=drain)
+        job.close()
+        console.print(_rich_table([totals], title="stream totals"))
+    except PipeForgeError as e:
+        _fail(e)
+
+
+@app.command()
+def produce(topic: str = typer.Option("clicks"), total: int = typer.Option(5000), rate: float = typer.Option(0, help="events/s; 0 = as fast as possible with virtual event time"),
+            kafka: Optional[str] = typer.Option(None, help="Kafka bootstrap servers; default = local file broker"),
+            broker_path: str = typer.Option(".pipeforge/broker"), seed: int = 42, clean_data: bool = typer.Option(False, "--clean")):
+    """Produce synthetic clickstream events to a topic."""
+    try:
+        from .streaming.broker import create_broker
+        from .streaming.producer import produce_events
+        b = create_broker({"type": "kafka", "bootstrap": kafka} if kafka else {"type": "file", "path": broker_path}, Path.cwd())
+        n = produce_events(b, topic, total, rate, seed, dirty=not clean_data)
+        b.close()
+        console.print(f"Produced {n} events to '{topic}'")
+    except PipeForgeError as e:
+        _fail(e)
+
+
+# ---------------------------------------------------------------- orchestration
+@app.command()
+def schedule(file: str = typer.Argument("pipeline.yml"), cron: Optional[str] = typer.Option(None, help='e.g. "*/5 * * * *"'),
+             every: Optional[str] = typer.Option(None, help="e.g. 30s, 10m"), max_runs: Optional[int] = typer.Option(None), var: Optional[list[str]] = VarOpt):
+    """Run a pipeline repeatedly (cron or interval). Ctrl+C to stop."""
+    try:
+        from .orchestration.scheduler import schedule as sched
+        sched(file, cron, every, max_runs, _vars(var))
+    except (PipeForgeError, ValueError) as e:
+        _fail(e)
+
+
+@app.command("export-airflow")
+def export_airflow_cmd(file: str = typer.Argument("pipeline.yml"), out: Optional[str] = typer.Option(None, "-o"), var: Optional[list[str]] = VarOpt):
+    """Generate an Apache Airflow DAG file for the pipeline."""
+    try:
+        from .orchestration.airflow import export_airflow
+        from .registry import load_plugins
+        cfg = _load(file, var)
+        load_plugins(cfg.plugins, cfg.base_dir)
+        text = export_airflow(cfg)
+        if out:
+            Path(out).write_text(text)
+            console.print(f"Airflow DAG written to {out}")
+        else:
+            print(text)
+    except PipeForgeError as e:
+        _fail(e)
+
+
+# ---------------------------------------------------------------- serving
+@app.command()
+def serve(project: Optional[str] = typer.Option(None), host: str = "127.0.0.1", port: int = 8000):
+    """Start the REST API over the lake (tables, SQL, runs, models, /metrics)."""
+    import uvicorn
+    root, _ = _store(project)
+    os.environ["PF_PROJECT"] = str(root)
+    uvicorn.run("pipeforge.serving.api:app", host=host, port=port)
+
+
+@app.command()
+def dashboard(project: Optional[str] = typer.Option(None), port: int = 8501):
+    """Open the Streamlit dashboard (runs, lineage, quality, data explorer, streaming, models)."""
+    root, _ = _store(project)
+    env = {**os.environ, "PF_PROJECT": str(root)}
+    script = Path(__file__).parent / "serving" / "dashboard.py"
+    subprocess.run([sys.executable, "-m", "streamlit", "run", str(script), "--server.port", str(port),
+                    "--server.headless", "true", "--browser.gatherUsageStats", "false"], env=env, check=False)
 
 
 if __name__ == "__main__":

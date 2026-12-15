@@ -1,0 +1,7 @@
+.venv
+**/lake
+**/.pipeforge
+**/models
+**/data
+**/__pycache__
+.git
